@@ -12,7 +12,7 @@ from pathlib import Path
 
 from lamp_follow import LampConfig
 
-from .world import Realism, World
+from .world import HEAD_LENGTH, Realism, World
 
 PAGE = Path(__file__).with_name("index.html")
 MAX_WORLDS = 8
@@ -43,6 +43,7 @@ class Simulation:
             world = self._world(str(request.get("page", "")))
             world.hand = hand
             world.camera_works = bool(request.get("camera_works", True))
+            world.has_sensor = bool(request.get("has_sensor", True))
             world.realism.frame_rate = frame_rate
             if command:
                 getattr(world.controller, command)()
@@ -54,6 +55,8 @@ class Simulation:
                 "still": world.controller.is_still,
                 "targets": asdict(world.targets),
                 "actual": asdict(world.actual),
+                "head": world.head,
+                "distance": world.measure() if world.has_sensor else None,
                 "seen": [seen.x, seen.y] if seen else None,
             }
 
@@ -82,7 +85,7 @@ def make_server(config: LampConfig, port: int) -> ThreadingHTTPServer:
             if self.path == "/":
                 self._reply(200, "text/html; charset=utf-8", PAGE.read_bytes())
             elif self.path == "/config":
-                self._reply_json(200, asdict(config))
+                self._reply_json(200, {**asdict(config), "head_length": HEAD_LENGTH})
             else:
                 self._reply_json(404, {"error": "not found"})
 

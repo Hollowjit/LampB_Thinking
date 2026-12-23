@@ -6,12 +6,13 @@ import tempfile
 import unittest
 from dataclasses import replace
 
-from lamp_follow import FollowController, Hand, LampConfig, Mode, arm_angles, load_config
+from lamp_follow import ArmConfig, FollowController, Hand, JointTargets, LampConfig, Mode, head_position, load_config
+from lamp_follow.carrier import arm_angles
 from lamp_follow.geometry import angle_between, bearing, reachable_pan
 from lamp_follow.motion import Joint, OneEuroFilter
 
 DT = 0.02
-NAMES = ("pan", "tilt", "extend")
+ARM = load_config(os.path.join(os.path.dirname(__file__), "..", "configs", "folding_arm.json"))
 
 
 def run(lamp, seconds, hand=None, start=None, frames=True):
@@ -30,7 +31,7 @@ def ready_lamp(config=None):
     lamp = FollowController(config)
     lamp.step(0.0)
     lamp.unfold()
-    run(lamp, 15)
+    run(lamp, 20)
     assert lamp.mode is Mode.READY, lamp.mode
     return lamp
 
@@ -152,62 +153,119 @@ class Following(unittest.TestCase):
             self.assertGreater(sign * (lamp.targets.extend - before), 0.02)
 
     def test_limits_hold_for_any_input(self):
+        post, arm = LampConfig(), ARM
+        self.check_limits(post, {"pan": post.pan, "tilt": post.tilt, "extend": post.extend})
+        joints = {"turn": arm.arm.turn, "shoulder": arm.arm.shoulder, "elbow": arm.arm.elbow}
+        self.check_limits(arm, {"pan": arm.pan, "tilt": arm.tilt, **joints})
+
+    def check_limits(self, config, joints):
         rng = random.Random(11)
-        config = LampConfig()
         lamp = ready_lamp(config)
-        joints = [getattr(config, n) for n in NAMES]
-        last, last_v = lamp.targets, [0.0] * 3
+        last, last_v = lamp.targets, dict.fromkeys(joints, 0.0)
         now = lamp._now
         commands = (lamp.fold, lamp.unfold, lamp.stop, lamp.resume)
-        for _ in range(40000):
+        for _ in range(30000):
             now += DT
             if rng.random() < 0.3:
                 hand = None if rng.random() < 0.1 else Hand(rng.random(), rng.random())
                 lamp.see(hand, now - rng.uniform(0, 0.3))
+            if rng.random() < 0.05:
+                lamp.see_distance(rng.choice((None, 0.1, 0.28, 1.0)))
             if rng.random() < 0.005:
                 rng.choice(commands)()
             t = lamp.step(now)
-            for i, (n, j) in enumerate(zip(NAMES, joints)):
-                v = (getattr(t, n) - getattr(last, n)) / DT
-                self.assertTrue(j.min <= getattr(t, n) <= j.max)
+            for name, j in joints.items():
+                v = (getattr(t, name) - getattr(last, name)) / DT
+                self.assertTrue(j.min <= getattr(t, name) <= j.max)
                 self.assertLessEqual(abs(v), j.max_speed * 1.0001)
-                self.assertLessEqual(abs(v - last_v[i]), j.max_accel * DT * 1.0001)
-                last_v[i] = v
+                self.assertLessEqual(abs(v - last_v[name]), j.max_accel * DT * 1.0001)
+                last_v[name] = v
             last = t
 
 
 class FoldingArm(unittest.TestCase):
-    path = os.path.join(os.path.dirname(__file__), "..", "configs", "folding_arm.json")
+    def test_angles_put_the_head_where_asked(self):
+        config = LampConfig(arm=ArmConfig())
+        for reach, rise in ((0.3, 0.0), (0.3, 0.5), (0.15, 0.2), (0.6, 0.0)):
+            shoulder, elbow = arm_angles(reach, rise, config.arm.link)
+            x, y, z = head_position(config, JointTargets(0, 0, turn=90, shoulder=shoulder, elbow=elbow))
+            self.assertAlmostEqual(x, 0)
+            self.assertAlmostEqual(y, reach)
+            self.assertAlmostEqual(z, config.retracted_height + rise)
 
-    def test_angles_put_the_head_at_the_extension(self):
-        for elevation in (0, 30, 90):
-            for extend in (0.0, 0.2, 0.6, 1.0):
-                shoulder, elbow = arm_angles(extend, elevation, 0.5)
-                a, b = math.radians(shoulder), math.radians(shoulder + 180 - elbow)
-                x = 0.5 * (math.cos(a) + math.cos(b))
-                z = 0.5 * (math.sin(a) + math.sin(b))
-                self.assertAlmostEqual(x, extend * math.cos(math.radians(elevation)))
-                self.assertAlmostEqual(z, extend * math.sin(math.radians(elevation)))
+    def test_folded_puts_the_head_at_the_top_of_the_post(self):
+        config = LampConfig(arm=ArmConfig())
+        x, y, z = head_position(config, FollowController(config).targets)
+        self.assertAlmostEqual(math.hypot(x, y), 0)
+        self.assertAlmostEqual(z, config.retracted_height)
 
-    def test_folded_hangs_down_and_straight_reaches_out(self):
-        self.assertAlmostEqual(arm_angles(0.0, 0, 0.5).shoulder, -90)
-        self.assertAlmostEqual(arm_angles(0.0, 0, 0.5).elbow, 0)
-        self.assertAlmostEqual(arm_angles(1.0, 0, 0.5).shoulder, 0)
-        self.assertAlmostEqual(arm_angles(1.0, 0, 0.5).elbow, 180)
+    def test_elbow_stays_open_while_following(self):
+        for y in (0.98, 0.02):
+            lamp = ready_lamp(ARM)
+            low = min(t.elbow for t in run(lamp, 20, Hand(0.5, y)))
+            self.assertGreater(low, 25)
 
-    def test_proposed_arm_stays_slow_and_never_shuts_on_a_hand(self):
-        config = load_config(self.path)
-        lamp = FollowController(config)
-        lamp.step(0.0)
-        lamp.unfold()
-        angles = [arm_angles(t.extend, config.extend_elevation, config.arm_link) for t in run(lamp, 20)]
-        self.assertIs(lamp.mode, Mode.READY)
-        following = run(lamp, 20, Hand(0.5, 0.98)) + run(lamp, 20, Hand(0.5, 0.02))
-        self.assertGreaterEqual(min(t.extend for t in following), config.follow.extend_min - 1e-9)
-        angles += [arm_angles(t.extend, config.extend_elevation, config.arm_link) for t in following]
-        for a, b in zip(angles, angles[1:]):
-            self.assertLessEqual(abs(b.elbow - a.elbow) / DT, 15)
-            self.assertLessEqual(abs(b.shoulder - a.shoulder) / DT, 15)
+    def test_post_turns_for_a_hand_far_to_the_side(self):
+        lamp = ready_lamp(ARM)
+        for _ in range(15):
+            run(lamp, 0.4, Hand(0.05, 0.5))
+        self.assertGreater(lamp.targets.turn, 20)
+        self.assertGreater(lamp.targets.heading, 90)
+
+    def test_folds_from_a_turned_and_raised_position(self):
+        lamp = ready_lamp(ARM)
+        run(lamp, 4, Hand(0.05, 0.1))
+        lamp.fold()
+        run(lamp, 30)
+        self.assertIs(lamp.mode, Mode.FOLDED)
+        t = lamp.targets
+        for value, goal in ((t.turn, 0), (t.shoulder, -90), (t.elbow, 0), (t.pan, 0)):
+            self.assertAlmostEqual(value, goal, delta=0.5)
+
+
+class DistanceSensor(unittest.TestCase):
+    def heights(self, config, reading, seconds, hand=None):
+        """Head heights while the sensor reports `reading`, a number, None, or "silent"."""
+        lamp = ready_lamp(config)
+        run(lamp, 1, Hand(0.5, 0.5))
+        lamp.see_distance(None)
+        out = [head_position(config, lamp.targets)[2]]
+        for _ in range(round(seconds / 0.08)):
+            if reading != "silent":
+                lamp.see_distance(reading)
+            out.append(head_position(config, run(lamp, 0.08, hand or Hand(0.5, 0.5))[-1])[2])
+        return out
+
+    def test_backs_away_from_something_near(self):
+        for config in (ARM, LampConfig()):
+            heights = self.heights(config, 0.15, 2)
+            self.assertGreater(heights[-1], heights[0] + 0.05)
+
+    def test_does_not_come_closer_when_nearly_too_near(self):
+        low_hand = Hand(0.5, 0.95)
+        steep = replace(ARM, ready_tilt=-50.0, follow=replace(ARM.follow, preferred_tilt=-50.0))
+        for config in (steep, LampConfig()):
+            free = self.heights(config, None, 3, low_hand)
+            limited = self.heights(config, 0.29, 3, low_hand)
+            self.assertLess(free[-1], free[0] - 0.02)
+            self.assertAlmostEqual(limited[-1], limited[0], delta=0.002)
+
+    def test_a_silent_or_broken_sensor_freezes_the_arm(self):
+        for reading in ("silent", math.nan, -1.0):
+            heights = self.heights(ARM, reading, 4, Hand(0.5, 0.05))
+            self.assertAlmostEqual(heights[-1], heights[len(heights) // 2], delta=0.001)
+
+    def test_folding_waits_for_the_way_to_clear(self):
+        lamp = ready_lamp(ARM)
+        lamp.fold()
+        for _ in range(200):
+            lamp.see_distance(0.1)
+            run(lamp, 0.1)
+        self.assertIs(lamp.mode, Mode.FOLDING)
+        for _ in range(300):
+            lamp.see_distance(None)
+            run(lamp, 0.1)
+        self.assertIs(lamp.mode, Mode.FOLDED)
 
 
 class HandLeaves(unittest.TestCase):
@@ -358,7 +416,7 @@ class Config(unittest.TestCase):
 
     def test_rejects_mistakes(self):
         for bad in ({"pann": {}}, {"pan": {"max_speed": 0}}, {"pan": 3}, {"slow_scale": "fast"},
-                    {"ready_tilt": -90}, {"follow": {"return_after": None}}, {"extend": {"max": -1}}, {"arm_link": 0.1}):
+                    {"ready_tilt": -90}, {"follow": {"return_after": None}}, {"extend": {"max": -1}}, {"arm": {"link": 0.1}}, {"arm": 1}):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 self.load(bad)
 

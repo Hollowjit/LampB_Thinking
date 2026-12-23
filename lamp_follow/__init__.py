@@ -1,11 +1,11 @@
 """Follow logic for the smart lamp. Standard library only, so it runs on a Raspberry Pi."""
 
-from .arm import ArmAngles, arm_angles
-from .config import CameraConfig, FollowConfig, JointConfig, LampConfig, load_config
-from .controller import FollowController, Hand, JointTargets, Mode
+from .carrier import JointTargets, head_position
+from .config import ArmConfig, CameraConfig, FollowConfig, JointConfig, LampConfig, load_config
+from .controller import FollowController, Hand, Mode
 
 __all__ = [
-    "ArmAngles",
+    "ArmConfig",
     "CameraConfig",
     "FollowConfig",
     "FollowController",
@@ -14,6 +14,6 @@ __all__ = [
     "JointTargets",
     "LampConfig",
     "Mode",
-    "arm_angles",
+    "head_position",
     "load_config",
 ]

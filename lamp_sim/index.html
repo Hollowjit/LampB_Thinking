@@ -53,15 +53,13 @@
     <h2>What the lamp's camera sees</h2>
     <canvas id="view" aria-label="The view from the camera in the lamp's head"></canvas>
   </section>
-  <dl>
-    <dt>Extension</dt><div class="bar"><i id="extend-bar"></i></div><dd id="extend"></dd>
-    <dt>Pan</dt><div class="bar"><i id="pan-bar"></i></div><dd id="pan"></dd>
-    <dt>Tilt</dt><div class="bar"><i id="tilt-bar"></i></div><dd id="tilt"></dd>
+  <dl id="joints">
   </dl>
   <section>
     <label><input type="checkbox" id="auto"> Move the hand for me</label>
     <label><input type="checkbox" id="present" checked> Hand is there</label>
     <label><input type="checkbox" id="camera" checked> Camera is working</label>
+    <label><input type="checkbox" id="sensor" checked> Distance sensor <output id="distance"></output></label>
     <label for="rate" style="margin-top:8px">Hand tracking speed <output id="rate-text"></output></label>
     <input type="range" id="rate" min="2" max="15" value="4">
   </section>
@@ -79,7 +77,7 @@ const unit = a => { const n = Math.hypot(...a) || 1; return a.map(v => v / n); }
 const DESK = { x0: -0.55, x1: 1.35, y0: -1.0, y1: 1.0 };
 const BOWL = { length: 0.28, width: 0.16, height: 0.15, foot: 0.05 };
 const POST = { radius: 0.017, stages: 5 };
-const HEAD = { radius: 0.021, length: 0.16 };
+const HEAD = { radius: 0.021 };  // Its length comes from the simulation.
 const BEAM = 26;
 const HAND_AREA = { x: [-0.5, 1.3], y: [-0.95, 0.95], z: [0.03, 1.5] };
 
@@ -165,10 +163,10 @@ function cylinder(from, to, radius, rgb) {
 }
 
 function pose() {
-  const a = state.actual, p = rad(a.pan), t = rad(a.tilt), e = rad(config.extend_elevation);
-  const along = [Math.cos(e), 0, Math.sin(e)];
+  const a = state.actual, p = rad(a.turn + a.pan), t = rad(a.tilt);
+  const e = rad(config.extend_elevation), along = [Math.cos(e), 0, Math.sin(e)];
   return {
-    along, base: [0, 0, config.retracted_height], head: add([0, 0, config.retracted_height], along, a.extend),
+    along, base: [0, 0, config.retracted_height], head: state.head,
     forward: [Math.cos(t) * Math.cos(p), Math.cos(t) * Math.sin(p), Math.sin(t)],
     right: [Math.sin(p), -Math.cos(p), 0],
     up: [-Math.sin(t) * Math.cos(p), -Math.sin(t) * Math.sin(p), Math.cos(t)],
@@ -235,7 +233,7 @@ function drawPool(lamp) {
 function drawBeam(lamp) {
   const level = lightLevel();
   if (level === 0) return;
-  const lens = add(lamp.head, lamp.forward, HEAD.length);
+  const lens = add(lamp.head, lamp.forward, config.head_length);
   const reach = lamp.forward[2] < -0.05 ? Math.min(1.1, -lens[2] / lamp.forward[2]) : 1.1;
   const end = add(lens, lamp.forward, reach), a = project(lens), b = project(end);
   const glow = g.createLinearGradient(a[0], a[1], b[0], b[1]);
@@ -293,11 +291,10 @@ function drawBowl(outside) {
 }
 const STEEL = [176, 178, 184], DARK = [70, 71, 76];
 function drawArm(lamp) {
-  // Two equal links. The same sum as lamp_follow/arm.py, kept here for drawing only.
-  const link = config.arm_link, half = Math.asin(clamp(state.actual.extend / 2 / link, 0, 1));
-  const down = cross(lamp.along, [0, 1, 0]).map(c => c * Math.sign(-cross(lamp.along, [0, 1, 0])[2] || 1));
-  const elbow = add(add(lamp.base, lamp.along, link * Math.sin(half)), down, link * Math.cos(half));
-  const offset = ([p, s]) => add(p, [0, 1, 0], s);
+  const turn = rad(state.actual.turn), upperAngle = rad(state.actual.shoulder), link = config.arm.link;
+  const out = [Math.cos(turn), Math.sin(turn), 0], across = [-Math.sin(turn), Math.cos(turn), 0];
+  const elbow = add(add(lamp.base, out, link * Math.cos(upperAngle)), [0, 0, 1], link * Math.sin(upperAngle));
+  const offset = ([p, s]) => add(p, across, s);
   // The links sit on either side of the post, so they can fold flat past it.
   const upper = [offset([lamp.base, 0.032]), offset([elbow, 0.032])], fore = [offset([elbow, -0.032]), offset([lamp.head, -0.032])];
   const pins = [[lamp.base, 0.034], [elbow, 0.036], [lamp.head, 0.034]];
@@ -306,10 +303,10 @@ function drawArm(lamp) {
     [0, () => { cylinder([0, 0, 0.01], add(lamp.base, [0, 0, 0.02]), POST.radius, STEEL);
                 pins.forEach(([p, s]) => cylinder(offset([p, s]), offset([p, -s]), 0.013, DARK)); }],
   ];
-  parts.sort((a, b) => (a[0] - b[0]) * Math.sign(eye[1] || 1)).forEach(([, draw]) => draw());
+  parts.sort((a, b) => (a[0] - b[0]) * Math.sign(dot(eye, across) || 1)).forEach(([, draw]) => draw());
 }
 function drawPost(lamp) {
-  if (config.arm_link) return drawArm(lamp);
+  if (config.arm) return drawArm(lamp);
   // The fixed tube stands in the bowl. The others slide out of it, thinner each time.
   cylinder([0, 0, 0.01], lamp.base, POST.radius, STEEL);
   const each = state.actual.extend / (POST.stages - 1);
@@ -325,10 +322,10 @@ function drawPost(lamp) {
 function drawHead(lamp) {
   // Three plain segments with dark seams, after TARS.
   const parts = [[0, 0.3], [0.33, 0.63], [0.66, 0.97]].map(([a, b]) =>
-    () => cylinder(add(lamp.head, lamp.forward, a * HEAD.length), add(lamp.head, lamp.forward, b * HEAD.length), HEAD.radius, STEEL));
-  const core = () => cylinder(add(lamp.head, lamp.forward, 0.01), add(lamp.head, lamp.forward, 0.95 * HEAD.length), HEAD.radius * 0.86, DARK);
+    () => cylinder(add(lamp.head, lamp.forward, a * config.head_length), add(lamp.head, lamp.forward, b * config.head_length), HEAD.radius, STEEL));
+  const core = () => cylinder(add(lamp.head, lamp.forward, 0.01), add(lamp.head, lamp.forward, 0.95 * config.head_length), HEAD.radius * 0.86, DARK);
   if (dot(lamp.forward, look) > 0) parts.reverse();
-  const lens = add(lamp.head, lamp.forward, HEAD.length * 0.975), facing = dot(lamp.forward, sub(eye, lens)) > 0;
+  const lens = add(lamp.head, lamp.forward, config.head_length * 0.975), facing = dot(lamp.forward, sub(eye, lens)) > 0;
   core();
   parts.forEach(draw => draw());
   if (!facing) return;
@@ -428,6 +425,20 @@ function drawView() {
 
 // Panel
 
+function joints() {
+  const { arm, extend, pan, tilt } = config;
+  const carrier = arm ? [["turn", "Post turn", arm.turn], ["shoulder", "Shoulder", arm.shoulder], ["elbow", "Elbow", arm.elbow]]
+                      : [["extend", "Extension", extend]];
+  return [...carrier, ["pan", "Pan", pan], ["tilt", "Tilt", tilt]];
+}
+function buildJoints() {
+  for (const [name, label] of joints()) {
+    const term = document.createElement("dt"), bar = document.createElement("div"), mark = document.createElement("i"), value = document.createElement("dd");
+    term.textContent = label; bar.className = "bar"; mark.id = `${name}-bar`; value.id = name;
+    bar.append(mark);
+    $("joints").append(term, bar, value);
+  }
+}
 function show(id, value) { if ($(id).textContent !== value) $(id).textContent = value; }
 function drawPanel() {
   const [title, detail] = MODES[state.mode];
@@ -437,14 +448,12 @@ function drawPanel() {
   show("fold", folds ? "Unfold" : "Fold");
   $("fold").disabled = stopped;
   show("stop", stopped ? "Resume" : "Stop");
-  const a = state.actual;
-  show("extend", `${Math.round(a.extend * 100)} cm`);
-  show("pan", `${Math.round(a.pan) || 0}°`);
-  show("tilt", `${Math.round(a.tilt) || 0}°`);
-  for (const name of ["extend", "pan", "tilt"]) {
-    const { min, max } = config[name];
-    $(`${name}-bar`).style.left = `${100 * (a[name] - min) / (max - min)}%`;
+  for (const [name, , { min, max }] of joints()) {
+    const at = state.actual[name];
+    show(name, name === "extend" ? `${Math.round(at * 100)} cm` : `${Math.round(at) || 0}°`);
+    $(`${name}-bar`).style.left = `${100 * (at - min) / (max - min)}%`;
   }
+  show("distance", !$("sensor").checked ? "off" : state.distance === null ? "clear" : `${Math.round(state.distance * 100)} cm`);
   show("rate-text", `${$("rate").value} per second`);
 }
 
@@ -483,11 +492,7 @@ $("fold").addEventListener("click", () => { command = $("fold").textContent.toLo
 $("stop").addEventListener("click", () => { command = $("stop").textContent.toLowerCase(); });
 $("auto").addEventListener("change", () => { autoTime = 0; if ($("auto").checked) $("present").checked = true; });
 
-// The folding arm cannot rise above a high hand, so its demonstration stays lower.
-function autoHand(t) {
-  const lift = config.arm_link ? 0.1 : 0.22;
-  return [0.6 + 0.14 * Math.cos(t * 0.45), 0.42 * Math.sin(t * 0.45), 0.1 + lift - lift * Math.cos(t * 0.19)];
-}
+const autoHand = t => [0.6 + 0.14 * Math.cos(t * 0.45), 0.42 * Math.sin(t * 0.45), 0.32 - 0.22 * Math.cos(t * 0.19)];
 function advanceAuto(dt) {
   if (!$("auto").checked) return;
   autoTime += dt;
@@ -510,7 +515,7 @@ async function frame(now) {
     const reply = await fetch("/step", {
       method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ page, dt, command: sent, hand: $("present").checked ? hand : null,
-                             camera_works: $("camera").checked, frame_rate: Number($("rate").value) }),
+                             camera_works: $("camera").checked, has_sensor: $("sensor").checked, frame_rate: Number($("rate").value) }),
     });
     if (!reply.ok) throw new Error(await reply.text());
     state = await reply.json();
@@ -526,6 +531,8 @@ async function frame(now) {
 }
 async function start() {
   config = await (await fetch("/config")).json();
+  buildJoints();
+  if (config.arm) { orbit.distance = 2.9; orbit.centre[2] = 0.58; }  // The raised arm is taller.
   const shape = angle => Math.tan(rad(angle) / 2);
   view.style.aspectRatio = shape(config.camera.horizontal_fov) / shape(config.camera.vertical_fov);
   requestAnimationFrame(frame);

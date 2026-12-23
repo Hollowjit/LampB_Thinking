@@ -17,8 +17,8 @@ pretend lamp, camera and hand. Both need only Python 3.9 or newer, with nothing 
     targets = lamp.step(time.monotonic())  # .pan and .tilt in degrees, .extend in metres
 
 `x` and `y` run from 0 to 1 from the top left of the raw image, not mirrored. `captured_at` uses
-the same clock as `step`. Call both from one thread. For a folding arm,
-`arm_angles(targets.extend, ...)` gives the shoulder and elbow angles.
+the same clock as `step`. Call both from one thread. A folding arm uses
+`.turn`, `.shoulder` and `.elbow` in place of `.extend`.
 
 The lamp must be folded when the program starts, because nothing measures where the joints are.
 
@@ -39,16 +39,19 @@ The lamp must be folded when the program starts, because nothing measures where 
 lamp also needs a switch that cuts motor power, joints that do not drop when it does, and a motor
 driver that holds still if targets stop arriving.
 
-## Known gap: no sense of distance
+## Keeping clear of the hand
 
-The logic knows the direction of the hand but not how far away it is. With the folding arm, a hand
-held near the height of the head makes the arm reach towards it, which could touch the hand and
-often loses sight of it. Before real motors move, the tracker should also report the size of the
-hand in the image, so that the lamp can keep its distance.
+With no distance sensor, the lamp knows the direction of the hand but not how far away it is. A
+sensor in the head is optional: call `lamp.see_distance(metres)` for each reading, or
+`lamp.see_distance(None)` when nothing is in range. Below 25 cm the head slowly backs away. Below
+32 cm it does not come closer. Folding and unfolding wait. If the sensor falls silent, the arm
+freezes and only pan and tilt keep following.
+
+The sensor sees a narrow cone and the arm moves slowly, so it cannot dodge a quick hand. What
+matters more is the height the arm works at: see `preferred_tilt` in `configs/folding_arm.json`.
 
 ## What is guessed
 
 Everything marked GUESS in `config.py`: speeds, accelerations, angle limits, retracted height and
-delays. `configs/folding_arm.json` copies a mechanism proposal that has not been approved. It keeps
-the post's own turn still and lets the head do the turning. The simulation has no weight, wobble
-or collisions, so it shows the behaviour of the logic, not that the mechanism is safe or strong.
+delays. `configs/folding_arm.json` copies a mechanism proposal that has not been approved.
+The simulation has no weight, wobble or collisions, so it shows the behaviour of the logic, not that the mechanism is safe or strong.

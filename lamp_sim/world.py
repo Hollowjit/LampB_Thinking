@@ -10,9 +10,12 @@ import random
 from collections import deque
 from dataclasses import dataclass
 
-from lamp_follow import FollowController, Hand, JointTargets, LampConfig
+from lamp_follow import FollowController, Hand, JointTargets, LampConfig, head_position
 
 CONTROL_DT = 0.02
+HEAD_LENGTH = 0.16  # GUESS: from the pivot to the light, the camera and the distance sensor.
+SENSOR_RANGE = 1.2  # Typical for a small time-of-flight sensor, as is the cone's half angle.
+SENSOR_CONE = 12.5
 MAX_RANGE = 2.0  # GUESS: beyond this the tracker no longer finds the hand.
 
 Point = tuple[float, float, float]
@@ -37,6 +40,7 @@ class World:
         self.time = 0.0
         self.hand: Point | None = None
         self.camera_works = True
+        self.has_sensor = True
         self.targets = self.controller.step(0.0)
         self.actual = self.targets
         self.last_frame: Hand | None = None
@@ -57,11 +61,12 @@ class World:
         while self._in_flight and self._in_flight[0][0] + r.latency <= self.time:
             captured_at, self.last_frame = self._in_flight.popleft()
             self.controller.see(self.last_frame, captured_at)
+        if self.has_sensor:
+            self.controller.see_distance(self.measure())
         self.targets = self.controller.step(self.time)
         k = 1 - math.exp(-CONTROL_DT / r.motor_lag) if r.motor_lag > 0 else 1.0
-        a, t = self.actual, self.targets
         self.actual = JointTargets(
-            a.pan + k * (t.pan - a.pan), a.tilt + k * (t.tilt - a.tilt), a.extend + k * (t.extend - a.extend)
+            **{name: now + k * (getattr(self.targets, name) - now) for name, now in vars(self.actual).items()}
         )
 
     def _capture(self) -> Hand | None:
@@ -76,13 +81,11 @@ class World:
 
     @property
     def head(self) -> Point:
-        e = math.radians(self.config.extend_elevation)
-        out = self.actual.extend
-        return out * math.cos(e), 0.0, self.config.retracted_height + out * math.sin(e)
+        return head_position(self.config, self.actual)
 
     def axes(self) -> tuple[Point, Point, Point]:
         """Forward, right and up directions of the head."""
-        p, t = math.radians(self.actual.pan), math.radians(self.actual.tilt)
+        p, t = math.radians(self.actual.heading), math.radians(self.actual.tilt)
         forward = (math.cos(t) * math.cos(p), math.cos(t) * math.sin(p), math.sin(t))
         right = (math.sin(p), -math.cos(p), 0.0)
         up = (-math.sin(t) * math.cos(p), -math.sin(t) * math.sin(p), math.cos(t))
@@ -99,6 +102,25 @@ class World:
         y = 0.5 - up / ahead / math.tan(math.radians(camera.vertical_fov) / 2) / 2
         seen = Hand(x, y)
         return seen if seen.is_valid() else None
+
+    def measure(self) -> float | None:
+        """What the distance sensor at the tip of the head reads: the hand or the desk, whichever is nearer."""
+        forward = self.axes()[0]
+        tip = tuple(a + HEAD_LENGTH * b for a, b in zip(self.head, forward))
+        found = [tip[2] / -forward[2]] if forward[2] < 0 else []
+        if self.hand:
+            offset = [a - b for a, b in zip(self.hand, tip)]
+            away = math.hypot(*offset)
+            if sum(a * b for a, b in zip(offset, forward)) >= away * math.cos(math.radians(SENSOR_CONE)):
+                found.append(away)
+        return min((d for d in found if d <= SENSOR_RANGE), default=None)
+
+    def gap(self) -> float:
+        """Shortest distance from the hand to any part of the head."""
+        forward = self.axes()[0]
+        offset = [a - b for a, b in zip(self.hand, self.head)]
+        along = min(HEAD_LENGTH, max(0.0, sum(a * b for a, b in zip(offset, forward))))
+        return math.hypot(*(a - along * b for a, b in zip(offset, forward)))
 
     def aim_error(self) -> float:
         """Angle in degrees between the light's centre line and the hand."""

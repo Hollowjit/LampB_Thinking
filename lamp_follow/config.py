@@ -72,10 +72,35 @@ class FollowConfig:
     # this angle. It stays still while the angle is within the band.
     preferred_tilt: float = -40.0
     preferred_tilt_band: float = 10.0
-    # Following never retracts further than this, so a folding arm cannot shut on a hand.
-    extend_min: float = 0.0
-    # Metres of extension asked for per degree outside the band.
+    # With a distance sensor: the head backs away from anything nearer than this, in metres.
+    # It moves closer again only beyond `clear_distance`.
+    min_distance: float = 0.25
+    clear_distance: float = 0.32
+    # The sensor sees a narrow cone, so a near reading counts for this long after it was made.
+    sensor_memory: float = 1.0
+    # A sensor that has reported once and is then silent for this long freezes the arm.
+    sensor_timeout: float = 0.5
+    # Metres of extension or height asked for per degree outside the band.
     extend_gain: float = 0.01
+
+
+@dataclass(frozen=True)
+class ArmConfig:
+    """A folding arm in place of the sliding post. Taken from a proposal that is not approved yet."""
+
+    turn: JointConfig = JointConfig(-170.0, 170.0, 36.0, 60.0)
+    # Folded, the upper arm hangs straight down (-90) and the elbow is shut (0).
+    shoulder: JointConfig = JointConfig(-90.0, 90.0, 15.0, 30.0)
+    elbow: JointConfig = JointConfig(0.0, 180.0, 15.0, 30.0)
+    link: float = 0.5  # Length of the upper arm and of the forearm.
+    # GUESS: the head stays this far out from the post while following. It also keeps
+    # the elbow open, so the arm cannot shut on a hand.
+    reach: float = 0.3
+    ready_rise: float = 0.35  # Head height above the shoulder in the ready pose.
+    max_distance: float = 0.6  # Head to shoulder, limited for early tests.
+    # The post turns once the hand is this far to one side of the arm. Pan does the rest.
+    turn_band: float = 15.0
+    turn_gain: float = 0.5  # Degrees of turn asked for per degree outside the band.
 
 
 @dataclass(frozen=True)
@@ -94,9 +119,8 @@ class LampConfig:
     # Direction the extension moves in: 90 is straight up, 0 is straight forward.
     extend_elevation: float = 90.0
 
-    # For an arm of two equal links that folds, instead of a sliding post: the length of
-    # one link. See arm.py. None means the extension slides.
-    arm_link: float | None = None
+    # Set for a folding arm. `retracted_height` is then the shoulder height, and `extend` is unused.
+    arm: ArmConfig | None = None
 
     # GUESS: folded, the head points straight up and continues the line of the post.
     folded_tilt: float = 90.0
@@ -123,9 +147,11 @@ class LampConfig:
         _require(f.tilt_min <= self.ready_tilt <= f.tilt_max, "ready_tilt is outside the follow tilt range")
         _require(self.pan.min <= self.ready_pan <= self.pan.max, "ready_pan is outside the pan limits")
         _require(self.extend.min <= self.ready_extend <= self.extend.max, "ready_extend is outside the extend limits")
-        _require(0 <= f.extend_min <= self.ready_extend, "extend_min must be between 0 and ready_extend")
-        _require(self.arm_link is None or 2 * self.arm_link >= self.extend.max, "arm_link is too short for the extend limit")
+        if self.arm is not None:
+            self._check_arm(self.arm)
         _require(0 < f.dead_zone_settle < f.dead_zone_start, "dead_zone_settle must be above 0 and below dead_zone_start")
+        _require(0 < f.min_distance < f.clear_distance, "min_distance must be above 0 and below clear_distance")
+        _require(f.sensor_timeout > 0 and f.sensor_memory >= 0, "sensor times are out of range")
         _require(f.settle_speed > 0, "settle_speed must be above 0")
         _require(f.smoothing_cutoff_hz > 0 and f.smoothing_speed_gain >= 0, "smoothing values are out of range")
         _require(f.acquire_frames >= 1, "acquire_frames must be at least 1")
@@ -133,6 +159,19 @@ class LampConfig:
         _require(0 < self.slow_scale <= 1, "slow_scale must be above 0 and at most 1")
         _require(0 < c.horizontal_fov < 170 and 0 < c.vertical_fov < 170, "camera field of view must be between 0 and 170")
         _require(c.latency >= 0 and c.timeout > 0, "camera times are out of range")
+
+    @staticmethod
+    def _check_arm(a: ArmConfig) -> None:
+        for name in ("turn", "shoulder", "elbow"):
+            joint = getattr(a, name)
+            _require(joint.min < joint.max, f"arm.{name}: min must be below max")
+            _require(joint.max_speed > 0 and joint.max_accel > 0, f"arm.{name}: speed and acceleration must be above 0")
+        _require(a.turn.min <= 0 <= a.turn.max, "arm.turn: 0, the folded angle, must be within its limits")
+        _require(a.shoulder.min <= -90 <= a.shoulder.max, "arm.shoulder: -90, the folded angle, must be within its limits")
+        _require(a.elbow.min <= 0 <= a.elbow.max, "arm.elbow: 0, the folded angle, must be within its limits")
+        _require(0 < a.reach < a.max_distance <= 2 * a.link, "arm: reach < max_distance <= two links is required")
+        _require(0 <= a.ready_rise and math.hypot(a.reach, a.ready_rise) <= a.max_distance, "arm.ready_rise is out of reach")
+        _require(0 <= a.turn_band < 90 and 0 < a.turn_gain <= 1, "arm turn settings are out of range")
 
 
 def _require(ok: bool, message: str) -> None:
@@ -156,10 +195,12 @@ def _override(base, values, where: str):
         if name not in known:
             raise ValueError(f"unknown setting: {label}")
         current = getattr(base, name)
+        if label == "arm" and value is not None:
+            current = current or ArmConfig()
         if dataclasses.is_dataclass(current):
             changes[name] = _override(current, value, label + ".")
             continue
-        optional = label in ("follow.fold_after", "arm_link")
+        optional = label in ("follow.fold_after", "arm")
         is_number = isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
         if not is_number and not (optional and value is None):
             raise ValueError(f"{label}: expected a number")

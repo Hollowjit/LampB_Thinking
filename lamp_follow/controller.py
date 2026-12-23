@@ -16,6 +16,7 @@ from collections import deque
 from dataclasses import dataclass
 from enum import Enum
 
+from .carrier import JointTargets, arrived, make_carrier
 from .config import LampConfig
 from .geometry import angle_between, bearing, nearest_turn, reachable_pan
 from .motion import Joint, OneEuroFilter
@@ -47,13 +48,6 @@ class Hand:
         return 0 <= self.x <= 1 and 0 <= self.y <= 1
 
 
-@dataclass(frozen=True)
-class JointTargets:
-    pan: float  # degrees
-    tilt: float  # degrees
-    extend: float  # metres
-
-
 class FollowController:
     def __init__(self, config: LampConfig | None = None) -> None:
         """Starts folded. The real lamp must be folded too, since nothing here measures it."""
@@ -61,22 +55,25 @@ class FollowController:
         self.mode = Mode.FOLDED
         self._pan = Joint(c.pan, 0.0)
         self._tilt = Joint(c.tilt, c.folded_tilt)
-        self._extend = Joint(c.extend, 0.0)
+        self._carrier = make_carrier(c)
         self._mode_to_resume = Mode.FOLDED
 
         f = c.follow
         self._pan_filter = OneEuroFilter(f.smoothing_cutoff_hz, f.smoothing_speed_gain)
         self._tilt_filter = OneEuroFilter(f.smoothing_cutoff_hz, f.smoothing_speed_gain)
         self._history_seconds = c.camera.timeout + c.joint_delay
-        self._history: deque[tuple[float, float, float]] = deque()  # time, pan, tilt
+        self._history: deque[tuple[float, float, float]] = deque()  # time, heading, tilt
         self._now: float | None = None
         self._frame_time: float | None = None  # Capture time of the newest frame used.
         self._sighting_time: float | None = None  # Capture time of the newest accepted sighting.
         self._seen_at = -math.inf  # Step time of the newest accepted sighting.
         self._streak = 0
         self._jump: tuple[float, float] | None = None
+        self._distances: deque[tuple[float, float]] = deque()  # Step time, metres.
+        self._distance_time: float | None = None  # Step time of the newest report, None without a sensor.
+        self._backing_away = False
         self._chasing = False
-        self._aim = (c.ready_pan, c.ready_tilt)
+        self._aim = (c.ready_pan, c.ready_tilt)  # Heading in the room, and tilt.
 
     # Commands
 
@@ -148,8 +145,22 @@ class FollowController:
         self._seen_at = self._now
         if self.mode is not Mode.FOLLOWING and self._streak >= self.config.follow.acquire_frames:
             self.mode = Mode.FOLLOWING
-            self._aim = (self._pan.position, self._tilt.position)
+            self._aim = (self._heading, self._tilt.position)
             self._chasing = False
+
+    def see_distance(self, metres: float | None) -> None:
+        """Report the nearest thing in front of the head, or None if nothing is in range.
+
+        Optional. A lamp that never calls this follows without knowing how close it is.
+        """
+        if self._now is None:
+            return
+        # A broken reading is not proof of a clear path, so it is left to time out.
+        if metres is not None and not 0 <= metres < math.inf:
+            return
+        self._distance_time = self._now
+        if metres is not None:
+            self._distances.append((self._now, metres))
 
     # Output
 
@@ -158,7 +169,13 @@ class FollowController:
         dt = 0.0 if self._now is None else min(MAX_STEP, max(0.0, now - self._now))
         self._now = now if self._now is None else max(self._now, now)
 
-        if self.mode is Mode.FOLLOWING:
+        moving_by_itself = self.mode in (Mode.UNFOLDING, Mode.RETURNING, Mode.FOLDING)
+        if moving_by_itself and (self._sensor_is_silent() or self._too_close()):
+            # Wait for the way to clear.
+            self._pan.brake(dt)
+            self._tilt.brake(dt)
+            self._brake_carrier(dt)
+        elif self.mode is Mode.FOLLOWING:
             self._follow(dt)
         elif self.mode is Mode.HOLDING:
             self._finish_turn(dt)
@@ -169,7 +186,7 @@ class FollowController:
                 self.mode = Mode.READY
         elif self.mode is Mode.UNFOLDING:
             # Rise clear first, then swing the head out.
-            if self._extend_to(self.config.ready_extend, dt):
+            if self._carrier.go_ready(dt):
                 if self._turn_to(self.config.ready_pan, self.config.ready_tilt, dt):
                     self._start_waiting(Mode.READY)
             else:
@@ -178,13 +195,14 @@ class FollowController:
         elif self.mode is Mode.FOLDING:
             # Line the head up with the post first, then sink.
             if self._turn_to(0.0, self.config.folded_tilt, dt):
-                if self._extend_to(0.0, dt):
+                if self._carrier.go_folded(dt):
                     self.mode = Mode.FOLDED
             else:
-                self._extend.brake(dt)
+                self._brake_carrier(dt)
         else:
-            for joint in (self._pan, self._tilt, self._extend):
-                joint.brake(dt)
+            self._pan.brake(dt)
+            self._tilt.brake(dt)
+            self._brake_carrier(dt)
 
         fold_after = self.config.follow.fold_after
         if fold_after is not None and self.mode is Mode.READY and self._now - self._seen_at >= fold_after:
@@ -195,11 +213,12 @@ class FollowController:
 
     @property
     def targets(self) -> JointTargets:
-        return JointTargets(self._pan.position, self._tilt.position, self._extend.position)
+        carried = {name: joint.position for name, joint in self._carrier.joints.items()}
+        return JointTargets(self._pan.position, self._tilt.position, **carried)
 
     @property
     def is_still(self) -> bool:
-        return all(abs(j.velocity) < 1e-3 * j.config.max_speed for j in (self._pan, self._tilt, self._extend))
+        return all(abs(j.velocity) < 1e-3 * j.config.max_speed for j in (self._pan, self._tilt, *self._carrier.joints.values()))
 
     # Following
 
@@ -210,47 +229,71 @@ class FollowController:
             self._finish_turn(dt)
             return
 
-        pan = reachable_pan(self._pan_filter.value, self._pan.position, self.config.pan)
         tilt = min(f.tilt_max, max(f.tilt_min, self._tilt_filter.value))
-        off_by = angle_between(self._pan.position, self._tilt.position, pan, tilt)
+        heading = self._carrier.turn + self._pan_for(self._pan_filter.value)
+        off_by = angle_between(self._heading, self._tilt.position, heading, tilt)
         if off_by > f.dead_zone_start:
             self._chasing = True
         elif off_by < f.dead_zone_settle and self._hand_speed() < f.settle_speed:
             self._chasing = False
         if self._chasing:
-            self._aim = (pan, tilt)
-        self._pan.move_to(self._aim[0], dt)
+            # Not the reachable heading: the post may turn and bring the rest within reach.
+            self._aim = (self._pan_filter.value, tilt)
+        if self._sensor_is_silent():
+            self._brake_carrier(dt)
+        elif self._too_close():
+            self._carrier.back_away(self._heading, self._tilt.position, dt)
+        else:
+            clear = self._nearest() >= f.clear_distance
+            self._carrier.follow(self._pan_filter.value, tilt, clear, dt)
+        self._turn_to_aim(dt)
+
+    @property
+    def _heading(self) -> float:
+        return self._carrier.turn + self._pan.position
+
+    def _pan_for(self, heading: float) -> float:
+        return reachable_pan(heading - self._carrier.turn, self._pan.position, self.config.pan)
+
+    def _turn_to_aim(self, dt: float) -> None:
+        self._pan.move_to(self._pan_for(self._aim[0]), dt)
         self._tilt.move_to(self._aim[1], dt)
-        self._adjust_height(pan, tilt, dt)
+
+    def _sensor_is_silent(self) -> bool:
+        return self._distance_time is not None and self._now - self._distance_time > self.config.follow.sensor_timeout
+
+    def _too_close(self) -> bool:
+        f = self.config.follow
+        # Back off a little further than the limit, so the lamp does not twitch at it.
+        limit = (f.min_distance + f.clear_distance) / 2 if self._backing_away else f.min_distance
+        self._backing_away = self._nearest() < limit
+        return self._backing_away
+
+    def _nearest(self) -> float:
+        """The nearest recent reading, or infinity if there is none."""
+        while self._distances and self._distances[0][0] < self._now - self.config.follow.sensor_memory:
+            self._distances.popleft()
+        return min((metres for _, metres in self._distances), default=math.inf)
+
+    def _brake_carrier(self, dt: float) -> None:
+        for joint in self._carrier.joints.values():
+            joint.brake(dt)
 
     def _hand_speed(self) -> float:
         across = self._pan_filter.speed * math.cos(math.radians(self._tilt_filter.value))
         return math.hypot(across, self._tilt_filter.speed)
 
-    def _adjust_height(self, pan: float, tilt: float, dt: float) -> None:
-        """Extend or retract so that the light reaches the hand at the preferred angle."""
-        f = self.config.follow
-        off = tilt - f.preferred_tilt
-        outside = math.copysign(max(0.0, abs(off) - f.preferred_tilt_band), off)
-        if outside == 0:
-            self._extend.brake(dt)
-            return
-        # How much moving along the extension axis shifts the hand's angle, from -1 to 1.
-        # It is what makes the same rule work for a post that does not go straight up.
-        e, p, t = (math.radians(a) for a in (self.config.extend_elevation, pan, tilt))
-        effect = math.sin(e) * math.cos(t) - math.cos(e) * math.sin(t) * math.cos(p)
-        goal = self._extend.position + f.extend_gain * outside * effect
-        self._extend.move_to(max(f.extend_min, goal), dt)
-
     def _finish_turn(self, dt: float) -> None:
         """Keep turning to where the hand was last seen, which also shows what is just past it."""
-        self._pan.move_to(self._aim[0], dt)
-        self._tilt.move_to(self._aim[1], dt)
-        self._extend.brake(dt)
+        if self._too_close() and not self._sensor_is_silent():
+            self._carrier.back_away(self._heading, self._tilt.position, dt)
+        else:
+            self._brake_carrier(dt)
+        self._turn_to_aim(dt)
 
     def _hold(self) -> None:
         if self.mode is Mode.STOPPED:
-            self._aim = (self._pan.position, self._tilt.position)
+            self._aim = (self._heading, self._tilt.position)
             self._start_waiting(Mode.HOLDING)
         else:
             self.mode = Mode.HOLDING
@@ -276,19 +319,17 @@ class FollowController:
 
     def _go_to_ready(self, dt: float) -> bool:
         turned = self._turn_to(self.config.ready_pan, self.config.ready_tilt, dt)
-        return self._extend_to(self.config.ready_extend, dt) and turned
+        return self._carrier.go_ready(dt) and turned
 
     def _turn_to(self, pan: float, tilt: float, dt: float) -> bool:
-        arrived = [_go(self._pan, pan, dt, self.config.slow_scale), _go(self._tilt, tilt, dt, self.config.slow_scale)]
-        return all(arrived)
-
-    def _extend_to(self, extend: float, dt: float) -> bool:
-        return _go(self._extend, extend, dt, self.config.slow_scale)
+        self._pan.move_to(pan, dt, self.config.slow_scale)
+        self._tilt.move_to(tilt, dt, self.config.slow_scale)
+        return arrived(self._pan, pan) and arrived(self._tilt, tilt)
 
     # Where the head was
 
     def _remember(self) -> None:
-        self._history.append((self._now, self._pan.position, self._tilt.position))
+        self._history.append((self._now, self._heading, self._tilt.position))
         while self._history[0][0] < self._now - self._history_seconds:
             self._history.popleft()
 
@@ -302,9 +343,3 @@ class FollowController:
                 return entry[1] + k * (after[1] - entry[1]), entry[2] + k * (after[2] - entry[2])
             after = entry
         return after[1], after[2]
-
-
-def _go(joint: Joint, goal: float, dt: float, speed_scale: float) -> bool:
-    joint.move_to(goal, dt, speed_scale)
-    travel = joint.config.max - joint.config.min
-    return abs(joint.position - goal) < 1e-3 * travel and abs(joint.velocity) < 0.02 * joint.config.max_speed

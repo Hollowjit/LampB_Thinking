@@ -1,18 +1,23 @@
 """The follow logic closed in a loop with a pretend lamp and camera."""
 
 import math
+import os
 import statistics
 import unittest
 from dataclasses import replace
 
-from lamp_follow import LampConfig, Mode
-from lamp_sim.world import Realism, World
+from lamp_follow import LampConfig, Mode, load_config
+from lamp_sim.world import HEAD_LENGTH, Realism, World
 
 
-def unfolded(config=None, realism=None, seed=1):
+ARM = load_config(os.path.join(os.path.dirname(__file__), "..", "configs", "folding_arm.json"))
+
+
+def unfolded(config=None, realism=None, seed=1, sensor=True):
     world = World(config, realism, seed)
+    world.has_sensor = sensor
     world.controller.unfold()
-    world.advance(15)
+    world.advance(20)
     assert world.controller.mode is Mode.READY
     return world
 
@@ -84,6 +89,37 @@ class ClosedLoop(unittest.TestCase):
         self.assertIs(world.controller.mode, Mode.FOLLOWING)
         off = abs(world.actual.tilt - config.follow.preferred_tilt)
         self.assertLess(off, max(start, config.follow.preferred_tilt_band + 6))
+
+    def test_folding_arm_keeps_a_rising_hand_and_stays_clear_of_it(self):
+        for sensor in (False, True):
+            with self.subTest(sensor=sensor):
+                world = unfolded(ARM, sensor=sensor)
+                lost, gaps = 0, []
+                for i in range(4000):
+                    t = i * 0.02
+                    world.hand = (0.6 + 0.14 * math.cos(t * 0.45), 0.42 * math.sin(t * 0.45), 0.32 - 0.22 * math.cos(t * 0.19))
+                    world.advance(0.02)
+                    lost += world.controller.mode is not Mode.FOLLOWING
+                    gaps.append(world.gap())
+                self.assertLess(lost / 4000, 0.02)
+                self.assertGreater(min(gaps), 0.4)
+
+    def test_sensor_backs_the_arm_away_from_a_hand_raised_slowly_to_it(self):
+        gaps = {}
+        for sensor in (False, True):
+            world = unfolded(ARM, sensor=sensor)
+            world.hand = (0.55, 0.0, 0.3)
+            world.advance(4)
+            forward = world.axes()[0]
+            goal = tuple(h + (HEAD_LENGTH + 0.12) * f for h, f in zip(world.head, forward))
+            while (left := math.dist(world.hand, goal)) > 0.001:
+                k = min(1.0, 0.05 * 0.02 / left)  # 5 cm a second.
+                world.hand = tuple(h + k * (g - h) for h, g in zip(world.hand, goal))
+                world.advance(0.02)
+            world.advance(3)
+            gaps[sensor] = world.gap()
+        self.assertLess(gaps[False], 0.2)
+        self.assertGreater(gaps[True], 0.25)
 
     def test_hand_out_of_view_then_back(self):
         world = unfolded()
