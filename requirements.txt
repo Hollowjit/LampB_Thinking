@@ -1,0 +1,3 @@
+# mediapipe pulls in numpy and OpenCV (opencv-contrib-python). Do not add
+# opencv-python as well: both packages install the same cv2 module.
+mediapipe==1.5.0
