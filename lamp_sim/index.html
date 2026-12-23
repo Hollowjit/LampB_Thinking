@@ -26,11 +26,12 @@
   button:focus-visible, input:focus-visible { outline: 2px solid var(--light); outline-offset: 2px; }
   #stop { background: var(--stop); border-color: var(--stop); color: #1b0a06; font-weight: 600; }
   #stop:hover { background: #ef6c53; }
-  #view { width: 100%; aspect-ratio: 4 / 3; display: block; border-radius: 6px; background: #0e0d0d; }
+  #view, #mirror { width: 100%; aspect-ratio: 4 / 3; display: block; border-radius: 6px; background: #0e0d0d; }
   dl { margin: 0; display: grid; grid-template-columns: auto 1fr auto; gap: 8px 12px; align-items: center; }
   dt { color: var(--dim); } dd { margin: 0; font-variant-numeric: tabular-nums; text-align: right; min-width: 4.2em; }
   .bar { height: 4px; background: var(--line); border-radius: 2px; position: relative; }
   .bar i { position: absolute; top: -4px; width: 4px; height: 12px; margin-left: -2px; border-radius: 2px; background: var(--light); }
+  [hidden] { display: none !important; }
   label { display: flex; align-items: center; gap: 8px; padding: 3px 0; }
   input { accent-color: var(--light); margin: 0; }
   label output { margin-left: auto; font-variant-numeric: tabular-nums; }
@@ -49,6 +50,10 @@
 <aside>
   <div aria-live="polite"><h1 id="mode">Connecting</h1><p id="detail"></p></div>
   <div class="row"><button id="fold">Unfold</button><button id="stop">Stop</button></div>
+  <section id="webcam" hidden>
+    <h2>What your webcam sees, mirrored</h2>
+    <canvas id="mirror" aria-label="Your hand as the webcam tracks it"></canvas>
+  </section>
   <section>
     <h2>What the lamp's camera sees</h2>
     <canvas id="view" aria-label="The view from the camera in the lamp's head"></canvas>
@@ -56,8 +61,8 @@
   <dl id="joints">
   </dl>
   <section>
-    <label><input type="checkbox" id="auto"> Move the hand for me</label>
-    <label><input type="checkbox" id="present" checked> Hand is there</label>
+    <label id="auto-row"><input type="checkbox" id="auto"> Move the hand for me</label>
+    <label id="present-row"><input type="checkbox" id="present" checked> Hand is there</label>
     <label><input type="checkbox" id="camera" checked> Camera is working</label>
     <label><input type="checkbox" id="sensor" checked> Distance sensor <output id="distance"></output></label>
     <label for="rate" style="margin-top:8px">Hand tracking speed <output id="rate-text"></output></label>
@@ -423,6 +428,25 @@ function drawView() {
   }
 }
 
+// Seen from the webcam. Only the tracked points are drawn. The picture itself stays in Python.
+
+const BONES = [[0, 1, 2, 3, 4], [0, 5, 6, 7, 8], [5, 9, 10, 11, 12], [9, 13, 14, 15, 16], [13, 17, 18, 19, 20], [0, 17]];
+const mirror = $("mirror"), m = mirror.getContext("2d");
+function drawMirror({ landmarks, aspect, fps }) {
+  mirror.style.aspectRatio = aspect;
+  const [w, h] = fit(mirror, m), put = i => [(1 - landmarks[i][0]) * w, landmarks[i][1] * h];
+  m.fillStyle = "#0e0d0d"; m.fillRect(0, 0, w, h);
+  if (!landmarks.length) {
+    m.fillStyle = "#a39d93"; m.font = "14px system-ui, sans-serif"; m.textAlign = "center";
+    m.fillText(fps ? "No hand visible" : "No picture", w / 2, h / 2);
+    return;
+  }
+  m.strokeStyle = "#e9b48a"; m.lineWidth = 3; m.lineCap = m.lineJoin = "round";
+  for (const bone of BONES) {
+    m.beginPath(); bone.map(put).forEach((p, i) => i ? m.lineTo(...p) : m.moveTo(...p)); m.stroke();
+  }
+}
+
 // Panel
 
 function joints() {
@@ -443,7 +467,8 @@ function show(id, value) { if ($(id).textContent !== value) $(id).textContent = 
 function drawPanel() {
   const [title, detail] = MODES[state.mode];
   show("mode", state.mode === "stopped" && !state.still ? "Stopping" : title);
-  show("detail", detail);
+  const unseen = state.webcam?.hand && !state.seen && ["ready", "holding"].includes(state.mode);
+  show("detail", unseen ? "Your hand is outside the lamp's view. Move it lower or towards the middle." : detail);
   const folds = ["folded", "folding"].includes(state.mode), stopped = state.mode === "stopped";
   show("fold", folds ? "Unfold" : "Fold");
   $("fold").disabled = stopped;
@@ -454,7 +479,7 @@ function drawPanel() {
     $(`${name}-bar`).style.left = `${100 * (at - min) / (max - min)}%`;
   }
   show("distance", !$("sensor").checked ? "off" : state.distance === null ? "clear" : `${Math.round(state.distance * 100)} cm`);
-  show("rate-text", `${$("rate").value} per second`);
+  show("rate-text", `${state.webcam ? Math.round(state.webcam.fps) : $("rate").value} per second`);
 }
 
 // Input
@@ -463,7 +488,7 @@ let drag = null;
 scene.addEventListener("pointerdown", e => {
   if (!state) return;
   const p = project(hand);
-  const onHand = $("present").checked && Math.hypot(e.offsetX - p[0], e.offsetY - p[1]) < Math.max(28, 0.1 * p[2]);
+  const onHand = !config.webcam && $("present").checked && Math.hypot(e.offsetX - p[0], e.offsetY - p[1]) < Math.max(28, 0.1 * p[2]);
   drag = { onHand, x: e.offsetX, y: e.offsetY, dx: p[0] - e.offsetX, dy: p[1] - e.offsetY };
   if (onHand) $("auto").checked = false;
   scene.setPointerCapture(e.pointerId);
@@ -482,6 +507,7 @@ scene.addEventListener("pointermove", e => {
 for (const end of ["pointerup", "pointercancel"]) scene.addEventListener(end, () => { drag = null; });
 scene.addEventListener("wheel", e => {
   e.preventDefault();
+  if (config?.webcam) return;
   $("auto").checked = false;
   moveHand(hand[0], hand[1], hand[2] - clamp(e.deltaY, -60, 60) * 0.0006);
 }, { passive: false });
@@ -519,12 +545,17 @@ async function frame(now) {
     });
     if (!reply.ok) throw new Error(await reply.text());
     state = await reply.json();
+    if (state.webcam) {
+      $("present").checked = state.webcam.hand !== null;
+      if (state.webcam.hand) hand = state.webcam.hand;
+      drawMirror(state.webcam);
+    }
     drawScene(); drawView(); drawPanel();
   } catch (error) {
     console.error(error);
     command = command || sent;
     show("mode", "Not connected");
-    show("detail", "Start the simulation again with python3 -m lamp_sim. This page reconnects by itself.");
+    show("detail", "Start the simulation again in the terminal, which may say why it stopped. This page reconnects by itself.");
     await new Promise(done => setTimeout(done, 1000));
   }
   requestAnimationFrame(frame);
@@ -533,6 +564,12 @@ async function start() {
   config = await (await fetch("/config")).json();
   buildJoints();
   if (config.arm) { orbit.distance = 2.9; orbit.centre[2] = 0.58; }  // The raised arm is taller.
+  if (config.webcam) {
+    $("webcam").hidden = false;
+    for (const id of ["auto-row", "present-row", "rate"]) $(id).hidden = true;
+    orbit.turn = -20;  // Face the lamp, so that the hand moves to the same side as the real one.
+    show("hint", "Move your hand in front of the webcam: sideways, up and down, nearer and further. Drag to look around.");
+  }
   const shape = angle => Math.tan(rad(angle) / 2);
   view.style.aspectRatio = shape(config.camera.horizontal_fov) / shape(config.camera.vertical_fov);
   requestAnimationFrame(frame);

@@ -6,23 +6,28 @@ import json
 import math
 import threading
 from collections import OrderedDict
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from lamp_follow import LampConfig
 
+from .webcam import WebcamHand
 from .world import HEAD_LENGTH, Realism, World
 
 PAGE = Path(__file__).with_name("index.html")
 MAX_WORLDS = 8
 MAX_BODY = 4096
 REACH = 5.0  # Metres. Hands further away than this are refused.
+# A webcam brings its own noise and missed frames, so none are added.
+# GUESS: the latency is what sending the lamp's picture to a laptop might add.
+WEBCAM_REALISM = Realism(latency=0.1, noise=0.0, miss_rate=0.0)
 
 
 class Simulation:
-    def __init__(self, config: LampConfig) -> None:
+    def __init__(self, config: LampConfig, webcam: WebcamHand | None = None) -> None:
         self._config = config
+        self._webcam = webcam
         self._worlds: OrderedDict[str, World] = OrderedDict()
         self._lock = threading.Lock()
 
@@ -35,6 +40,10 @@ class Simulation:
             if not isinstance(hand, list) or len(hand) != 3:
                 raise ValueError("hand must be [x, y, z] or null")
             hand = tuple(_number(v, -REACH, REACH) for v in hand)
+        sighting = self._webcam.latest() if self._webcam else None
+        if sighting:
+            hand = sighting.hand
+            frame_rate = min(30.0, max(1.0, sighting.fps))
         command = request.get("command")
         if command not in (None, "unfold", "fold", "stop", "resume"):
             raise ValueError("unknown command")
@@ -58,15 +67,24 @@ class Simulation:
                 "head": world.head,
                 "distance": world.measure() if world.has_sensor else None,
                 "seen": [seen.x, seen.y] if seen else None,
+                "webcam": {
+                    "hand": sighting.hand,
+                    "landmarks": sighting.landmarks,
+                    "fps": sighting.fps,
+                    "aspect": sighting.aspect,
+                } if sighting else None,
             }
 
     def _world(self, page: str) -> World:
         if page not in self._worlds:
-            self._worlds[page] = World(self._config, seed=len(self._worlds) + 1)
+            self._worlds[page] = World(self._config, self._realism(), seed=len(self._worlds) + 1)
             while len(self._worlds) > MAX_WORLDS:
                 self._worlds.popitem(last=False)
         self._worlds.move_to_end(page)
         return self._worlds[page]
+
+    def _realism(self) -> Realism:
+        return replace(WEBCAM_REALISM) if self._webcam else Realism()
 
 
 def _number(value, low: float, high: float) -> float:
@@ -75,8 +93,8 @@ def _number(value, low: float, high: float) -> float:
     return min(high, max(low, value))
 
 
-def make_server(config: LampConfig, port: int) -> ThreadingHTTPServer:
-    simulation = Simulation(config)
+def make_server(config: LampConfig, port: int, webcam: WebcamHand | None = None) -> ThreadingHTTPServer:
+    simulation = Simulation(config, webcam)
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -85,7 +103,7 @@ def make_server(config: LampConfig, port: int) -> ThreadingHTTPServer:
             if self.path == "/":
                 self._reply(200, "text/html; charset=utf-8", PAGE.read_bytes())
             elif self.path == "/config":
-                self._reply_json(200, {**asdict(config), "head_length": HEAD_LENGTH})
+                self._reply_json(200, {**asdict(config), "head_length": HEAD_LENGTH, "webcam": webcam is not None})
             else:
                 self._reply_json(404, {"error": "not found"})
 
