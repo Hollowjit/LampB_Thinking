@@ -28,7 +28,7 @@ def read_frames(source: int | str, width: int = 640, height: int = 480):
             raise CameraError(
                 f"Could not open camera or video {source!r}. Close other apps that use "
                 "the camera, check that this terminal has camera permission, or try "
-                "--source 1."
+                "another camera number, such as 1."
             )
         is_webcam = isinstance(source, int)
         is_live = is_webcam or "://" in source

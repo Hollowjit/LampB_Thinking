@@ -77,6 +77,19 @@ python -m pytest
 The tests in `test_real_model.py` download the model and a test photo the first
 time, and are skipped if they cannot.
 
+## Move the simulated lamp with your hand
+
+After the setup above:
+
+```sh
+python -m lamp_sim --webcam --config configs/folding_arm.json
+```
+
+A page opens in your browser once the camera works. Press **Unfold**, wait about 20
+seconds, then move your hand 40 to 80 cm in front of the webcam. Use `--webcam 1` for
+another camera, and Ctrl+C to quit. The page shows the tracked points of your hand, and
+the camera picture is not sent to it. See [lamp_follow](lamp_follow/README.md) for how it works.
+
 ## Raspberry Pi
 
 **Nothing here has been run on a Pi. The frame rates are estimates.**

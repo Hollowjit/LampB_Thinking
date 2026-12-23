@@ -7,6 +7,17 @@ pretend lamp, camera and hand. Both need only Python 3.9 or newer, with nothing 
     python3 -m lamp_sim --config configs/folding_arm.json    # the proposed folding arm
     python3 -m unittest discover -s tests -p "test_follow_*.py"
 
+## Following your real hand
+
+`python -m lamp_sim --webcam` replaces the pretend hand with yours. It needs the hand tracking
+packages in `requirements.txt`.
+
+Your webcam stands still, but the lamp's camera moves with the head, so webcam positions cannot
+go straight to `see()`: the lamp would keep turning. `lamp_sim/webcam.py` places your hand in
+the pretend room, as if the webcam stood at the lamp's post, and the pretend camera looks at it.
+Distance comes from how large the palm looks, so it is rough. On the real lamp, with the camera
+in the head, tracker positions do go straight to `see()`.
+
 ## Using it on the lamp
 
     lamp = FollowController(load_config("lamp.json"))
@@ -52,6 +63,7 @@ matters more is the height the arm works at: see `preferred_tilt` in `configs/fo
 
 ## What is guessed
 
+The webcam's height and field of view and your palm's size, in `lamp_sim/webcam.py`.
 Everything marked GUESS in `config.py`: speeds, accelerations, angle limits, retracted height and
 delays. `configs/folding_arm.json` copies a mechanism proposal that has not been approved.
 The simulation has no weight, wobble or collisions, so it shows the behaviour of the logic, not that the mechanism is safe or strong.
