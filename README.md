@@ -81,14 +81,10 @@ time, and are skipped if they cannot.
 
 **Nothing here has been run on a Pi. The frame rates are estimates.**
 
-| Board | Does MediaPipe install? | Tracking on the board |
-| --- | --- | --- |
-| Pi 3 Model B (likely the one we have, not confirmed) | Yes, on 64-bit Raspberry Pi OS | About 3 to 6 fps (estimate), 1 GB memory |
-| Pi Zero 2 W | Yes, on 64-bit Raspberry Pi OS | About 2 to 5 fps (estimate), 512 MB memory is tight |
-| Pi 2 Model B v1.2 | Yes, on 64-bit Raspberry Pi OS | About 2 to 5 fps (estimate) |
-| Pi 2 Model B v1.0 or v1.1 | No, its processor is 32-bit only | Not possible with this library |
+The lamp's board is a Raspberry Pi 3 Model B with 1 GB of memory.
 
-The version is printed on the Pi 2's circuit board.
+- MediaPipe installs on it only with the 64-bit Raspberry Pi OS.
+- Tracking on the board itself should reach about 3 to 6 fps (estimate).
 
 Where this comes from:
 
@@ -96,21 +92,19 @@ Where this comes from:
   for 64-bit only, and its maintainers
   [confirm 32-bit is not supported](https://github.com/google-ai-edge/mediapipe/issues/4673).
 - [Raspberry Pi's processor list](https://www.raspberrypi.com/documentation/computers/processors.html)
-  gives the 32-bit Cortex-A7 for early Pi 2 boards, and the 64-bit Cortex-A53 for
-  later ones, the Pi 3 and the Zero 2 W.
+  gives the Pi 3 Model B a 64-bit Cortex-A53.
 - The estimate starts from [about 14 fps for one hand](https://github.com/Physicslibrary/Raspberry-Pi-MediaPipe-Experiment)
-  reported by someone else on a Pi 4, with an older MediaPipe. It assumes these
-  boards are roughly two to seven times slower.
+  reported by someone else on a Pi 4, with an older MediaPipe. It assumes the
+  Pi 3 is roughly two to five times slower.
 - Tracking used about 200 MB of memory on a 64-bit PC.
 
 ### Suggested setup
 
 Let the Pi send the camera picture over the network and drive the motors, and run
-the tracking on a laptop with `--source http://<pi address>/<stream>`. This works
-with any of these boards. The Pi's side of it is not written yet.
+the tracking on a laptop with `--source http://<pi address>/<stream>`. The Pi's side of it is not written yet.
 
 If the lamp must work without a laptop, a Pi 4 or 5 is the simple answer. On the
-boards above, following a brightly coloured marker or glove is much lighter work
+Pi 3, following a brightly coloured marker or glove is much lighter work
 than recognising a hand.
 
 `--source 0` expects a USB webcam. A ribbon-cable Pi camera would need extra code.
