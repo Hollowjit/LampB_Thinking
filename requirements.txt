@@ -1,3 +1,5 @@
 # mediapipe pulls in numpy and OpenCV (opencv-contrib-python). Do not add
 # opencv-python as well: both packages install the same cv2 module.
-mediapipe==1.5.0
+mediapipe==1.5.0; sys_platform != "darwin" or platform_machine != "x86_64"
+# The last version built for Intel Macs. It needs Python 3.9 to 3.12.
+mediapipe==0.10.21; sys_platform == "darwin" and platform_machine == "x86_64"

@@ -33,7 +33,9 @@ visible it says **NO HAND VISIBLE** in red. Press `q` to quit.
 If it does not start:
 
 - **macOS:** allow your terminal under System Settings > Privacy & Security >
-  Camera. MediaPipe 1.5.0 has no build for Intel Macs, only Apple silicon.
+  Camera.
+- **Intel Mac:** use Python 3.9 to 3.12. An older MediaPipe (0.10.21) is installed,
+  because newer versions have no Intel Mac build.
 - **Linux, `libEGL.so.1` or `libGLESv2` missing:** `sudo apt install libegl1 libgles2`.
 
 ### Use it from lamp code
