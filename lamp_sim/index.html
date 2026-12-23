@@ -1,0 +1,543 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lamp simulation</title>
+<link rel="icon" href="data:,">
+<style>
+  :root { --ink: #ece7de; --dim: #a39d93; --line: #3a3835; --panel: #211f1e; --light: #ffcb80; --stop: #e2583e; }
+  * { box-sizing: border-box; }
+  body { margin: 0; height: 100vh; display: grid; grid-template-columns: minmax(0, 1fr) 320px; background: #161514;
+         color: var(--ink); font: 15px/1.45 system-ui, sans-serif; }
+  #scene { width: 100%; height: 100%; display: block; touch-action: none; cursor: grab; }
+  #stage { position: relative; min-height: 0; overflow: hidden; }
+  #hint { position: absolute; left: 20px; right: 20px; top: 16px; margin: 0; color: var(--dim); font-size: 13px; pointer-events: none; }
+  aside { background: var(--panel); border-left: 1px solid var(--line); padding: 20px; overflow-y: auto;
+          display: flex; flex-direction: column; gap: 20px; }
+  h1 { font-size: 22px; line-height: 1.2; margin: 0 0 4px; font-weight: 600; }
+  #detail { margin: 0; color: var(--dim); min-height: 2.9em; }
+  h2 { font-size: 13px; font-weight: 600; margin: 0 0 8px; }
+  .row { display: flex; gap: 8px; }
+  button { flex: 1; font: inherit; color: var(--ink); background: #33302d; border: 1px solid #4b4743; border-radius: 6px;
+           padding: 9px 10px; cursor: pointer; }
+  button:hover:not(:disabled) { background: #403c38; }
+  button:disabled { opacity: .4; cursor: default; }
+  button:focus-visible, input:focus-visible { outline: 2px solid var(--light); outline-offset: 2px; }
+  #stop { background: var(--stop); border-color: var(--stop); color: #1b0a06; font-weight: 600; }
+  #stop:hover { background: #ef6c53; }
+  #view { width: 100%; aspect-ratio: 4 / 3; display: block; border-radius: 6px; background: #0e0d0d; }
+  dl { margin: 0; display: grid; grid-template-columns: auto 1fr auto; gap: 8px 12px; align-items: center; }
+  dt { color: var(--dim); } dd { margin: 0; font-variant-numeric: tabular-nums; text-align: right; min-width: 4.2em; }
+  .bar { height: 4px; background: var(--line); border-radius: 2px; position: relative; }
+  .bar i { position: absolute; top: -4px; width: 4px; height: 12px; margin-left: -2px; border-radius: 2px; background: var(--light); }
+  label { display: flex; align-items: center; gap: 8px; padding: 3px 0; }
+  input { accent-color: var(--light); margin: 0; }
+  label output { margin-left: auto; font-variant-numeric: tabular-nums; }
+  input[type=range] { width: 100%; margin: 4px 0 8px; }
+  @media (max-width: 760px) {
+    body { height: auto; grid-template-columns: 1fr; }
+    #stage { height: 60vh; } aside { border-left: 0; border-top: 1px solid var(--line); }
+  }
+</style>
+</head>
+<body>
+<main id="stage">
+  <canvas id="scene" aria-label="The lamp on a desk, with a hand it can follow"></canvas>
+  <p id="hint">Drag the hand to move it. Scroll to raise or lower it. Drag elsewhere to look around.</p>
+</main>
+<aside>
+  <div aria-live="polite"><h1 id="mode">Connecting</h1><p id="detail"></p></div>
+  <div class="row"><button id="fold">Unfold</button><button id="stop">Stop</button></div>
+  <section>
+    <h2>What the lamp's camera sees</h2>
+    <canvas id="view" aria-label="The view from the camera in the lamp's head"></canvas>
+  </section>
+  <dl id="joints">
+  </dl>
+  <section>
+    <label><input type="checkbox" id="auto"> Move the hand for me</label>
+    <label><input type="checkbox" id="present" checked> Hand is there</label>
+    <label><input type="checkbox" id="camera" checked> Camera is working</label>
+    <label><input type="checkbox" id="sensor" checked> Distance sensor <output id="distance"></output></label>
+    <label for="rate" style="margin-top:8px">Hand tracking speed <output id="rate-text"></output></label>
+    <input type="range" id="rate" min="2" max="15" value="4">
+  </section>
+</aside>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const rad = d => d * Math.PI / 180, clamp = (v, a, b) => Math.min(b, Math.max(a, v));
+const add = (a, b, k = 1) => [a[0] + b[0] * k, a[1] + b[1] * k, a[2] + b[2] * k];
+const sub = (a, b) => add(a, b, -1), dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const unit = a => { const n = Math.hypot(...a) || 1; return a.map(v => v / n); };
+
+// Metres. The bowl is measured from the photos. The post, head and beam are guesses.
+const DESK = { x0: -0.55, x1: 1.35, y0: -1.0, y1: 1.0 };
+const BOWL = { length: 0.28, width: 0.16, height: 0.15, foot: 0.05 };
+const POST = { radius: 0.017, stages: 5 };
+const HEAD = { radius: 0.021 };  // Its length comes from the simulation.
+const BEAM = 26;
+const HAND_AREA = { x: [-0.5, 1.3], y: [-0.95, 0.95], z: [0.03, 1.5] };
+
+const MODES = {
+  folded: ["Folded", "The lamp is a plain post. Unfold it to begin."],
+  unfolding: ["Unfolding", "The lamp extends first, then the head swings out."],
+  ready: ["Waiting for a hand", "The light is on the desk in front of the lamp."],
+  following: ["Following the hand", "Small movements near the centre are ignored on purpose."],
+  holding: ["Hand gone, holding still", "It goes back to its waiting pose after a while."],
+  returning: ["Going back to waiting", "Slowly, because nobody is leading it."],
+  folding: ["Folding", "The head lines up with the post, then the lamp retracts."],
+  stopped: ["Stopped", "Every joint brakes gently, then holds until you resume."],
+};
+
+let config, state;
+let hand = [0.55, 0.25, 0.12], command = null, autoTime = 0;
+const orbit = { turn: -52, lift: 24, distance: 2.5, centre: [0.3, 0, 0.42] };
+const page = Math.random().toString(36).slice(2);
+
+// Seen from outside
+
+const scene = $("scene"), g = scene.getContext("2d");
+let W = 0, H = 0, eye, look, side, top_, focal;
+
+function fit(canvas, context) {
+  const k = window.devicePixelRatio || 1, w = canvas.clientWidth, h = canvas.clientHeight;
+  if (canvas.width !== Math.round(w * k) || canvas.height !== Math.round(h * k)) {
+    canvas.width = Math.round(w * k); canvas.height = Math.round(h * k);
+  }
+  context.setTransform(k, 0, 0, k, 0, 0);
+  return [w, h];
+}
+function placeEye() {
+  const t = rad(orbit.turn), l = rad(orbit.lift);
+  const away = [Math.cos(l) * Math.cos(t), Math.cos(l) * Math.sin(t), Math.sin(l)];
+  eye = add(orbit.centre, away, orbit.distance);
+  look = away.map(v => -v);
+  side = unit(cross(look, [0, 0, 1]));
+  top_ = cross(side, look);
+  focal = Math.min(H * 1.45, W * 1.15);
+}
+function project(p) {
+  const d = sub(p, eye), z = Math.max(0.05, dot(d, look));
+  return [W / 2 + dot(d, side) / z * focal, H / 2 - dot(d, top_) / z * focal, focal / z];
+}
+function onPlane(px, py, z) {
+  const ray = add(add(look.map(v => v * focal), side, px - W / 2), top_, H / 2 - py);
+  const k = (z - eye[2]) / ray[2];
+  return k > 0 ? add(eye, ray, k) : null;
+}
+function polygon(points, fill, c = g) {
+  c.beginPath();
+  points.forEach((p, i) => i ? c.lineTo(p[0], p[1]) : c.moveTo(p[0], p[1]));
+  c.closePath(); c.fillStyle = fill; c.fill();
+}
+
+const ROOM_LIGHT = unit([-0.35, -0.6, 0.75]);
+function shade(rgb, normal, glow = 0) {
+  const k = 0.3 + 0.55 * Math.max(0, dot(normal, ROOM_LIGHT)) + glow;
+  return `rgb(${rgb.map(v => Math.round(Math.min(255, v * k))).join()})`;
+}
+// Fill with a hairline of the same colour, so neighbouring faces leave no gap.
+function face(points, colour) {
+  polygon(points.map(project), colour);
+  g.strokeStyle = colour; g.lineWidth = 0.7; g.stroke();
+}
+function cylinder(from, to, radius, rgb) {
+  const axis = unit(sub(to, from));
+  const u = unit(cross(axis, Math.abs(axis[2]) > 0.9 ? [1, 0, 0] : [0, 0, 1])), v = cross(axis, u);
+  const n = 20, ring = k => { const a = 2 * Math.PI * k / n; return add(u.map(c => c * Math.cos(a)), v, Math.sin(a)); };
+  for (let i = 0; i < n; i++) {
+    const a = ring(i), b = ring(i + 1), mid = ring(i + 0.5);
+    if (dot(mid, sub(eye, from)) < 0) continue;
+    // A bright streak reads as polished metal, like the real lamp.
+    const streak = 0.75 * Math.pow(Math.max(0, dot(mid, unit([-0.1, -0.9, 0.3]))), 14);
+    face([add(from, a, radius), add(from, b, radius), add(to, b, radius), add(to, a, radius)], shade(rgb, mid, streak));
+  }
+  for (const [end, normal] of [[to, axis], [from, axis.map(c => -c)]]) {
+    if (dot(normal, sub(eye, end)) > 0) {
+      face(Array.from({ length: n }, (_, i) => add(end, ring(i), radius)), shade(rgb, normal));
+    }
+  }
+}
+
+function pose() {
+  const a = state.actual, p = rad(a.turn + a.pan), t = rad(a.tilt);
+  const e = rad(config.extend_elevation), along = [Math.cos(e), 0, Math.sin(e)];
+  return {
+    along, base: [0, 0, config.retracted_height], head: state.head,
+    forward: [Math.cos(t) * Math.cos(p), Math.cos(t) * Math.sin(p), Math.sin(t)],
+    right: [Math.sin(p), -Math.cos(p), 0],
+    up: [-Math.sin(t) * Math.cos(p), -Math.sin(t) * Math.sin(p), Math.cos(t)],
+  };
+}
+const lightLevel = () => clamp((60 - state.actual.tilt) / 40, 0, 1);  // Off while the head is folded up.
+
+function deskOutline() {
+  const { x0, x1, y0, y1 } = DESK;
+  return [[x0, y0, 0], [x1, y0, 0], [x1, y1, 0], [x0, y1, 0]];
+}
+function drawDesk(lamp) {
+  const edge = deskOutline(), drop = [0, 0, -0.035];
+  for (let i = 0; i < 4; i++) {
+    const a = edge[i], b = edge[(i + 1) % 4], normal = unit(cross(sub(b, a), [0, 0, 1]));
+    if (dot(normal, sub(eye, a)) > 0) face([a, b, add(b, drop), add(a, drop)], shade([140, 112, 80], normal, -0.12));
+  }
+  polygon(edge.map(project), "#4a3e31");
+  g.save(); g.clip();
+  g.lineWidth = 1;
+  for (let i = 1; i < 60; i++) {
+    const y = DESK.y0 + (DESK.y1 - DESK.y0) * (i + 0.45 * Math.sin(i * 7.3)) / 60;
+    const a = project([DESK.x0, y, 0]), b = project([DESK.x1, y + 0.01 * Math.sin(i), 0]);
+    g.strokeStyle = `rgba(25,17,9,${0.05 + 0.07 * Math.abs(Math.sin(i * 3.1))})`;
+    g.beginPath(); g.moveTo(a[0], a[1]); g.lineTo(b[0], b[1]); g.stroke();
+  }
+  drawPool(lamp);
+  shadow([0, 0, 0], 0.17, 0.1, 0.5);
+  if ($("present").checked) shadow([hand[0], hand[1], 0], 0.07, 0.055, clamp(0.5 - hand[2] * 0.4, 0.1, 0.5));
+  g.restore();
+}
+function shadow(at, rx, ry, strength) {
+  for (let k = 6; k > 0; k--) {
+    const s = 0.6 + k * 0.12;
+    polygon(Array.from({ length: 28 }, (_, i) => {
+      const a = 2 * Math.PI * i / 28;
+      return project([at[0] + rx * s * Math.sin(a), at[1] + ry * s * Math.cos(a) * 1.3, 0]);
+    }), `rgba(10,7,4,${strength / 6})`);
+  }
+}
+// Where the edge of a cone of light with this half angle meets the desk.
+function coneOnDesk(lamp, angle, reach = 6) {
+  const points = [];
+  for (let i = 0; i < 48; i++) {
+    const a = 2 * Math.PI * i / 48, s = Math.tan(rad(angle));
+    const ray = unit(add(add(lamp.forward, lamp.right, s * Math.cos(a)), lamp.up, s * Math.sin(a)));
+    const k = ray[2] < -1e-3 ? Math.min(reach, -lamp.head[2] / ray[2]) : reach;
+    const p = add(lamp.head, ray, k);
+    points.push([p[0], p[1], 0]);
+  }
+  return points;
+}
+function drawPool(lamp) {
+  const level = lightLevel();
+  if (level === 0 || lamp.forward[2] > 0.4) return;
+  g.globalCompositeOperation = "lighter";
+  const height = Math.max(0.2, lamp.head[2] / Math.max(0.35, -lamp.forward[2]));
+  const strength = level * clamp(0.75 / height, 0.35, 1.1);
+  for (let k = 1; k <= 24; k++) {
+    polygon(coneOnDesk(lamp, BEAM * k / 24).map(project), `rgba(${Math.round(150 * strength)},${Math.round(116 * strength)},${Math.round(72 * strength)},0.067)`);
+  }
+  g.globalCompositeOperation = "source-over";
+}
+function drawBeam(lamp) {
+  const level = lightLevel();
+  if (level === 0) return;
+  const lens = add(lamp.head, lamp.forward, config.head_length);
+  const reach = lamp.forward[2] < -0.05 ? Math.min(1.1, -lens[2] / lamp.forward[2]) : 1.1;
+  const end = add(lens, lamp.forward, reach), a = project(lens), b = project(end);
+  const glow = g.createLinearGradient(a[0], a[1], b[0], b[1]);
+  glow.addColorStop(0, `rgba(255,214,150,${0.2 * level})`);
+  glow.addColorStop(1, "rgba(255,214,150,0)");
+  const wide = reach * Math.tan(rad(BEAM)) * 0.92, n = 40;
+  const ring = Array.from({ length: n }, (_, i) => {
+    const t = 2 * Math.PI * i / n;
+    return project(add(add(end, lamp.right, wide * Math.cos(t)), lamp.up, wide * Math.sin(t)));
+  });
+  g.globalCompositeOperation = "lighter";
+  polygon(hull([a, ...ring]), glow);
+  g.globalCompositeOperation = "source-over";
+}
+function hull(points) {
+  const p = points.map(q => [q[0], q[1]]).sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  const half = list => {
+    const out = [];
+    for (const q of list) {
+      while (out.length > 1) {
+        const [a, b] = out.slice(-2);
+        if ((b[0] - a[0]) * (q[1] - a[1]) - (b[1] - a[1]) * (q[0] - a[0]) > 0) break;
+        out.pop();
+      }
+      out.push(q);
+    }
+    out.pop();
+    return out;
+  };
+  return [...half(p), ...half(p.reverse())];
+}
+
+function bowlPoint(level, turn) {
+  // Oval at the rim, round at the foot. The long axis runs left to right across the desk.
+  const a = 2 * Math.PI * turn, spread = Math.pow(level, 0.62);
+  const half = size => BOWL.foot + (size / 2 - BOWL.foot) * spread;
+  const rim = BOWL.height * (1 - 0.1 * Math.cos(2 * a) * level);
+  return [half(BOWL.width) * Math.cos(a), half(BOWL.length) * Math.sin(a), rim * level];
+}
+function drawBowl(outside) {
+  const rows = 9, n = 40;
+  for (let i = 0; i < rows; i++) for (let j = 0; j < n; j++) {
+    const q = [[i, j], [i, j + 1], [i + 1, j + 1], [i + 1, j]].map(([r, c]) => bowlPoint(r / rows, c / n));
+    const normal = unit(cross(sub(q[1], q[0]), sub(q[3], q[0])));
+    if ((dot(normal, sub(eye, q[0])) > 0) !== outside) continue;
+    face(q, outside ? shade([255, 246, 236], normal, 0.08) : shade([226, 217, 208], normal.map(v => -v)));
+  }
+  if (!outside) {
+    face(Array.from({ length: n }, (_, j) => bowlPoint(0.02, j / n)), shade([190, 182, 174], [0, 0, 1], -0.1));
+  } else {
+    g.beginPath();
+    for (let j = 0; j <= n; j++) { const p = project(bowlPoint(1, j / n)); j ? g.lineTo(p[0], p[1]) : g.moveTo(p[0], p[1]); }
+    g.strokeStyle = "#dcd5cc"; g.lineWidth = 0.005 * project([0, 0, BOWL.height])[2]; g.lineJoin = "round"; g.stroke();
+  }
+}
+const STEEL = [176, 178, 184], DARK = [70, 71, 76];
+function drawArm(lamp) {
+  const turn = rad(state.actual.turn), upperAngle = rad(state.actual.shoulder), link = config.arm.link;
+  const out = [Math.cos(turn), Math.sin(turn), 0], across = [-Math.sin(turn), Math.cos(turn), 0];
+  const elbow = add(add(lamp.base, out, link * Math.cos(upperAngle)), [0, 0, 1], link * Math.sin(upperAngle));
+  const offset = ([p, s]) => add(p, across, s);
+  // The links sit on either side of the post, so they can fold flat past it.
+  const upper = [offset([lamp.base, 0.032]), offset([elbow, 0.032])], fore = [offset([elbow, -0.032]), offset([lamp.head, -0.032])];
+  const pins = [[lamp.base, 0.034], [elbow, 0.036], [lamp.head, 0.034]];
+  const parts = [
+    [0.032, () => cylinder(...upper, 0.011, STEEL)], [-0.032, () => cylinder(...fore, 0.011, STEEL)],
+    [0, () => { cylinder([0, 0, 0.01], add(lamp.base, [0, 0, 0.02]), POST.radius, STEEL);
+                pins.forEach(([p, s]) => cylinder(offset([p, s]), offset([p, -s]), 0.013, DARK)); }],
+  ];
+  parts.sort((a, b) => (a[0] - b[0]) * Math.sign(dot(eye, across) || 1)).forEach(([, draw]) => draw());
+}
+function drawPost(lamp) {
+  if (config.arm) return drawArm(lamp);
+  // The fixed tube stands in the bowl. The others slide out of it, thinner each time.
+  cylinder([0, 0, 0.01], lamp.base, POST.radius, STEEL);
+  const each = state.actual.extend / (POST.stages - 1);
+  const stages = Array.from({ length: POST.stages - 1 }, (_, i) => i);
+  if (dot(lamp.along, look) > 0) stages.reverse();
+  for (const i of stages) {
+    if (each < 0.002) break;
+    const from = add(lamp.base, lamp.along, i * each), r = POST.radius * (1 - 0.1 * (i + 1));
+    cylinder(from, add(from, lamp.along, each), r, STEEL);
+    cylinder(add(from, lamp.along, -0.008), from, POST.radius * (1 - 0.1 * i) * 1.06, DARK);
+  }
+}
+function drawHead(lamp) {
+  // Three plain segments with dark seams, after TARS.
+  const parts = [[0, 0.3], [0.33, 0.63], [0.66, 0.97]].map(([a, b]) =>
+    () => cylinder(add(lamp.head, lamp.forward, a * config.head_length), add(lamp.head, lamp.forward, b * config.head_length), HEAD.radius, STEEL));
+  const core = () => cylinder(add(lamp.head, lamp.forward, 0.01), add(lamp.head, lamp.forward, 0.95 * config.head_length), HEAD.radius * 0.86, DARK);
+  if (dot(lamp.forward, look) > 0) parts.reverse();
+  const lens = add(lamp.head, lamp.forward, config.head_length * 0.975), facing = dot(lamp.forward, sub(eye, lens)) > 0;
+  core();
+  parts.forEach(draw => draw());
+  if (!facing) return;
+  const disc = (r, colour) => polygon(Array.from({ length: 24 }, (_, i) => {
+    const a = 2 * Math.PI * i / 24;
+    return project(add(add(lens, lamp.right, r * Math.cos(a)), lamp.up, r * Math.sin(a)));
+  }), colour);
+  disc(HEAD.radius * 0.92, lightLevel() > 0 ? "#fff0d2" : "#8d8a84");
+  disc(HEAD.radius * 0.36, "#17171a");  // The camera, in the middle of the light ring.
+}
+
+const FINGERS = [[[-0.01, 0.034], [0.03, 0.062]], [[0.045, 0.026], [0.1, 0.034]], [[0.05, 0.009], [0.115, 0.011]],
+                 [[0.048, -0.009], [0.108, -0.013]], [[0.04, -0.025], [0.088, -0.036]]];
+function handShape() {
+  const at = ([x, y]) => [hand[0] - x + 0.02, hand[1] - y, hand[2]];
+  return { fingers: FINGERS.map(f => f.map(at)), palm: [at([0, 0.012]), at([0.03, 0.012]), at([0.03, -0.012]), at([0, -0.012])] };
+}
+function drawHand(put, c, size, lit) {
+  const { fingers, palm } = handShape();
+  const tone = lit ? "#e9b48a" : "#8f7058", rim = lit ? "#b97f58" : "#5e493a";
+  c.lineCap = c.lineJoin = "round";
+  for (const [extra, colour] of [[2.5, rim], [0, tone]]) {
+    c.strokeStyle = c.fillStyle = colour;
+    for (const [a, b] of fingers) {
+      const p = put(a), q = put(b);
+      if (!p || !q) return;
+      c.lineWidth = 0.017 * size + extra;
+      c.beginPath(); c.moveTo(p[0], p[1]); c.lineTo(q[0], q[1]); c.stroke();
+    }
+    const outline = palm.map(put);
+    if (outline.some(p => !p)) return;
+    c.lineWidth = 0.036 * size + extra;
+    c.beginPath(); outline.forEach((p, i) => i ? c.lineTo(p[0], p[1]) : c.moveTo(p[0], p[1])); c.closePath(); c.fill(); c.stroke();
+  }
+}
+function handIsLit(lamp) {
+  return lightLevel() > 0 && dot(unit(sub(hand, lamp.head)), lamp.forward) > Math.cos(rad(BEAM));
+}
+
+function drawScene() {
+  [W, H] = fit(scene, g);
+  placeEye();
+  const lamp = pose();
+  const wall = g.createLinearGradient(0, 0, 0, H);
+  wall.addColorStop(0, "#1d1f24"); wall.addColorStop(1, "#121212");
+  g.fillStyle = wall; g.fillRect(0, 0, W, H);
+  drawDesk(lamp);
+
+  const handThere = $("present").checked;
+  const showHand = () => {
+    if (!handThere) return;
+    const a = project(hand), b = project([hand[0], hand[1], 0]);
+    g.setLineDash([3, 4]); g.strokeStyle = "rgba(236,231,222,.35)"; g.lineWidth = 1;
+    g.beginPath(); g.moveTo(a[0], a[1]); g.lineTo(b[0], b[1]); g.stroke(); g.setLineDash([]);
+    drawHand(project, g, a[2], handIsLit(lamp));
+  };
+  const depth = p => dot(sub(p, eye), look);
+  const handBehind = depth(hand) > depth([0, 0, hand[2]]);
+  if (handBehind) showHand();
+  drawBowl(false);
+  const headFirst = dot(lamp.forward, look) > 0;
+  if (headFirst) { drawHead(lamp); drawPost(lamp); } else { drawPost(lamp); drawHead(lamp); }
+  drawBowl(true);
+  if (!handBehind) showHand();
+  drawBeam(lamp);
+}
+
+// Seen from the lamp's camera
+
+const view = $("view"), v = view.getContext("2d");
+function drawView() {
+  const [w, h] = fit(view, v), lamp = pose();
+  const fx = w / 2 / Math.tan(rad(config.camera.horizontal_fov) / 2), fy = h / 2 / Math.tan(rad(config.camera.vertical_fov) / 2);
+  const inCamera = p => { const d = sub(p, lamp.head); return [dot(d, lamp.right), dot(d, lamp.up), dot(d, lamp.forward)]; };
+  const put = p => { const c = inCamera(p); return c[2] > 0.03 ? [w / 2 + c[0] / c[2] * fx, h / 2 - c[1] / c[2] * fy, fx / c[2]] : null; };
+  v.fillStyle = "#0e0d0d"; v.fillRect(0, 0, w, h);
+  const text = message => { v.fillStyle = "#a39d93"; v.font = "14px system-ui, sans-serif"; v.textAlign = "center"; v.fillText(message, w / 2, h / 2); };
+  if (!$("camera").checked) return text("No picture");
+
+  const clipped = [], corners = deskOutline().map(inCamera), near = 0.03;
+  corners.forEach((a, i) => {
+    const b = corners[(i + 1) % 4];
+    if (a[2] > near) clipped.push(a);
+    if ((a[2] > near) !== (b[2] > near)) clipped.push(add(a, sub(b, a), (near - a[2]) / (b[2] - a[2])));
+  });
+  if (clipped.length > 2) polygon(clipped.map(c => [w / 2 + c[0] / c[2] * fx, h / 2 - c[1] / c[2] * fy]), "#6d5a44", v);
+  if ($("present").checked) { const p = put(hand); if (p) drawHand(put, v, p[2], true); }
+
+  v.lineWidth = 1.5; v.strokeStyle = "rgba(255,255,255,.55)"; v.setLineDash([4, 4]);
+  v.beginPath(); v.arc(w / 2, h / 2, Math.tan(rad(config.follow.dead_zone_start)) * fx, 0, 7); v.stroke(); v.setLineDash([]);
+  if (state.seen) {
+    const [x, y] = [state.seen[0] * w, state.seen[1] * h];
+    v.strokeStyle = "#ffcb80"; v.lineWidth = 2;
+    v.beginPath(); v.arc(x, y, 9, 0, 7); v.stroke();
+  }
+}
+
+// Panel
+
+function joints() {
+  const { arm, extend, pan, tilt } = config;
+  const carrier = arm ? [["turn", "Post turn", arm.turn], ["shoulder", "Shoulder", arm.shoulder], ["elbow", "Elbow", arm.elbow]]
+                      : [["extend", "Extension", extend]];
+  return [...carrier, ["pan", "Pan", pan], ["tilt", "Tilt", tilt]];
+}
+function buildJoints() {
+  for (const [name, label] of joints()) {
+    const term = document.createElement("dt"), bar = document.createElement("div"), mark = document.createElement("i"), value = document.createElement("dd");
+    term.textContent = label; bar.className = "bar"; mark.id = `${name}-bar`; value.id = name;
+    bar.append(mark);
+    $("joints").append(term, bar, value);
+  }
+}
+function show(id, value) { if ($(id).textContent !== value) $(id).textContent = value; }
+function drawPanel() {
+  const [title, detail] = MODES[state.mode];
+  show("mode", state.mode === "stopped" && !state.still ? "Stopping" : title);
+  show("detail", detail);
+  const folds = ["folded", "folding"].includes(state.mode), stopped = state.mode === "stopped";
+  show("fold", folds ? "Unfold" : "Fold");
+  $("fold").disabled = stopped;
+  show("stop", stopped ? "Resume" : "Stop");
+  for (const [name, , { min, max }] of joints()) {
+    const at = state.actual[name];
+    show(name, name === "extend" ? `${Math.round(at * 100)} cm` : `${Math.round(at) || 0}°`);
+    $(`${name}-bar`).style.left = `${100 * (at - min) / (max - min)}%`;
+  }
+  show("distance", !$("sensor").checked ? "off" : state.distance === null ? "clear" : `${Math.round(state.distance * 100)} cm`);
+  show("rate-text", `${$("rate").value} per second`);
+}
+
+// Input
+
+let drag = null;
+scene.addEventListener("pointerdown", e => {
+  if (!state) return;
+  const p = project(hand);
+  const onHand = $("present").checked && Math.hypot(e.offsetX - p[0], e.offsetY - p[1]) < Math.max(28, 0.1 * p[2]);
+  drag = { onHand, x: e.offsetX, y: e.offsetY, dx: p[0] - e.offsetX, dy: p[1] - e.offsetY };
+  if (onHand) $("auto").checked = false;
+  scene.setPointerCapture(e.pointerId);
+});
+scene.addEventListener("pointermove", e => {
+  if (!drag) return;
+  if (drag.onHand) {
+    const p = onPlane(e.offsetX + drag.dx, e.offsetY + drag.dy, hand[2]);
+    if (p) moveHand(p[0], p[1], hand[2]);
+  } else {
+    orbit.turn -= (e.offsetX - drag.x) * 0.35;
+    orbit.lift = clamp(orbit.lift + (e.offsetY - drag.y) * 0.25, 5, 80);
+    drag.x = e.offsetX; drag.y = e.offsetY;
+  }
+});
+for (const end of ["pointerup", "pointercancel"]) scene.addEventListener(end, () => { drag = null; });
+scene.addEventListener("wheel", e => {
+  e.preventDefault();
+  $("auto").checked = false;
+  moveHand(hand[0], hand[1], hand[2] - clamp(e.deltaY, -60, 60) * 0.0006);
+}, { passive: false });
+function moveHand(x, y, z) {
+  hand = [clamp(x, ...HAND_AREA.x), clamp(y, ...HAND_AREA.y), clamp(z, ...HAND_AREA.z)];
+}
+$("fold").addEventListener("click", () => { command = $("fold").textContent.toLowerCase(); });
+$("stop").addEventListener("click", () => { command = $("stop").textContent.toLowerCase(); });
+$("auto").addEventListener("change", () => { autoTime = 0; if ($("auto").checked) $("present").checked = true; });
+
+const autoHand = t => [0.6 + 0.14 * Math.cos(t * 0.45), 0.42 * Math.sin(t * 0.45), 0.32 - 0.22 * Math.cos(t * 0.19)];
+function advanceAuto(dt) {
+  if (!$("auto").checked) return;
+  autoTime += dt;
+  // Ease over from wherever the hand was.
+  const goal = autoHand(autoTime), k = Math.min(1, dt * 2.5);
+  moveHand(...add(hand, sub(goal, hand), k));
+}
+
+// Time. The page asks for steps of at least 0.02 s, because that is one step of the logic.
+
+let last = null;
+async function frame(now) {
+  if (last === null) last = now;
+  const dt = Math.floor(Math.min(0.2, (now - last) / 1000) / 0.02) * 0.02;
+  last = now - last > 200 ? now : last + dt * 1000;
+  advanceAuto(dt);
+  const sent = command;
+  command = null;
+  try {
+    const reply = await fetch("/step", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ page, dt, command: sent, hand: $("present").checked ? hand : null,
+                             camera_works: $("camera").checked, has_sensor: $("sensor").checked, frame_rate: Number($("rate").value) }),
+    });
+    if (!reply.ok) throw new Error(await reply.text());
+    state = await reply.json();
+    drawScene(); drawView(); drawPanel();
+  } catch (error) {
+    console.error(error);
+    command = command || sent;
+    show("mode", "Not connected");
+    show("detail", "Start the simulation again with python3 -m lamp_sim. This page reconnects by itself.");
+    await new Promise(done => setTimeout(done, 1000));
+  }
+  requestAnimationFrame(frame);
+}
+async function start() {
+  config = await (await fetch("/config")).json();
+  buildJoints();
+  if (config.arm) { orbit.distance = 2.9; orbit.centre[2] = 0.58; }  // The raised arm is taller.
+  const shape = angle => Math.tan(rad(angle) / 2);
+  view.style.aspectRatio = shape(config.camera.horizontal_fov) / shape(config.camera.vertical_fov);
+  requestAnimationFrame(frame);
+}
+start().catch(() => { show("detail", "The simulation did not answer. Start it with python3 -m lamp_sim and reload."); });
+</script>
+</body>
+</html>

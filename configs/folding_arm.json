@@ -1,0 +1,8 @@
+{
+  "retracted_height": 0.67,
+  "pan": { "min": -90, "max": 90 },
+  "ready_tilt": -65,
+  "camera": { "horizontal_fov": 69.4, "vertical_fov": 42.6 },
+  "follow": { "preferred_tilt": -70 },
+  "arm": {}
+}
